@@ -4,7 +4,7 @@ An interactive Turkish course from A0 to C2 (all six CEFR levels complete) with 
 
 **▶ Try it live: https://mo-badawi.github.io/sarman/**
 
-The live site is `index.html` in this repository — the whole app built into one self-contained file (`npm run build:single`, then copy `dist/turkish-academy.html` to `index.html`). Accounts and progress sync through Firebase (see below); guests keep their progress in the browser.
+The live site is the whole app built into one self-contained file. Every push to `main` tests, builds (`npm run build:single`) and publishes it with GitHub Actions (`.github/workflows/pages.yml`; **Settings → Pages → Source** must be **GitHub Actions**). Accounts and progress sync through Firebase (see below); guests keep their progress in the browser.
 
 ## Run
 
@@ -51,7 +51,7 @@ Setup (already done for the live project):
 1. Firebase console → create a project → add a **Web app** and copy its config into `src/lib/cloud-config.ts` (the config is public by design).
 2. Build → Authentication → enable **Email/Password** and **Google**. Settings → Authorized domains → add the site's domain (e.g. `<user>.github.io`).
 3. Build → Firestore Database → create (production mode), then **Rules** → paste `firebase/firestore.rules` → Publish.
-4. Rebuild (`npm run build:single`, copy `dist/turkish-academy.html` to `index.html`).
+4. Push to `main` to rebuild and publish.
 
 Tests run against the local Firebase emulators (`firebase emulators:start --only auth,firestore --project demo-turkish-academy`, build with `NEXT_PUBLIC_FIREBASE_EMULATOR=127.0.0.1 NEXT_PUBLIC_FIREBASE_PROJECT_ID=demo-turkish-academy`): sign-up, second device, offline and reconnect, wrong password, password reset, the security rules, guest and local-account migration, and account deletion. Build with `NEXT_PUBLIC_FIREBASE_API_KEY=""` for device-only accounts.
 
