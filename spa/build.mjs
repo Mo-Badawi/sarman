@@ -56,6 +56,12 @@ const html = `<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sarman — Learn Turkish</title>
 <meta name="description" content="Learn Turkish from A0 to C2 with an Arabic, English or Turkish interface.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://mo-badawi.github.io/sarman/">
+<meta property="og:title" content="Sarman: Learn Turkish">
+<meta property="og:description" content="Learn Turkish from A0 to C2 with an Arabic, English or Turkish interface.">
+<meta property="og:image" content="https://mo-badawi.github.io/sarman/icons/og.jpg">
+<meta name="twitter:card" content="summary_large_image">
 <meta name="theme-color" content="#fbf7f0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#010409" media="(prefers-color-scheme: dark)">
 <link rel="preconnect" href="https://fonts.googleapis.com">
