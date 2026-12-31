@@ -89,6 +89,8 @@ export function stopSpeaking() {
 
 /* ───────────────────────── Speech recognition ───────────────────────── */
 
+type RecAlt = { transcript: string; confidence: number };
+type RecResult = ArrayLike<RecAlt> & { isFinal?: boolean };
 type RecognitionCtor = new () => {
   lang: string;
   interimResults: boolean;
@@ -97,7 +99,7 @@ type RecognitionCtor = new () => {
   start: () => void;
   stop: () => void;
   abort: () => void;
-  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string; confidence: number }>> }) => void) | null;
+  onresult: ((e: { resultIndex?: number; results: ArrayLike<RecResult> }) => void) | null;
   onerror: ((e: { error: string }) => void) | null;
   onend: (() => void) | null;
 };
@@ -108,31 +110,124 @@ export function getRecognition(): RecognitionCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-export function recognizeOnce(lang = "tr-TR"): { promise: Promise<string[]>; stop: () => void } {
+/**
+ * Why recognition failed, in words the UI can explain:
+ * - denied: the microphone (or, on iPhone home-screen apps, speech recognition itself) was refused
+ * - noMic: no microphone, or it is busy (e.g. a recording is still running)
+ * - network: the browser's recognition service could not be reached
+ * - nothing: no speech was heard
+ * - unsupported: no recognition in this browser
+ */
+export type RecognitionError = "denied" | "noMic" | "network" | "nothing" | "unsupported" | "aborted";
+
+export function recognitionError(code: string): RecognitionError {
+  if (code === "not-allowed" || code === "service-not-allowed") return "denied";
+  if (code === "audio-capture") return "noMic";
+  if (code === "network") return "network";
+  if (code === "aborted") return "aborted";
+  if (code === "unsupported" || code === "language-not-supported") return "unsupported";
+  return "nothing";
+}
+
+/**
+ * Listen for one utterance.
+ * - interim results are reported as they arrive (live transcript)
+ * - every alternative of every result is collected, so the best match can be picked
+ * - if the browser ends without a "final" result (iOS Safari often does),
+ *   the last interim transcript is used instead of reporting "nothing heard"
+ * - a safety timeout stops listening, so the button never stays stuck on "Listening…"
+ */
+export function recognizeOnce(
+  lang = "tr-TR",
+  opts: { onInterim?: (text: string) => void; maxMs?: number } = {},
+): { promise: Promise<string[]>; stop: () => void; abort: () => void } {
   const Ctor = getRecognition();
-  if (!Ctor) return { promise: Promise.reject(new Error("unsupported")), stop: () => {} };
-  const rec = new Ctor();
+  if (!Ctor) return { promise: Promise.reject(new Error("unsupported")), stop: () => {}, abort: () => {} };
+  let rec: InstanceType<RecognitionCtor>;
+  try {
+    rec = new Ctor();
+  } catch {
+    return { promise: Promise.reject(new Error("unsupported")), stop: () => {}, abort: () => {} };
+  }
   rec.lang = lang;
-  rec.interimResults = false;
-  rec.maxAlternatives = 3;
+  rec.interimResults = true;
+  rec.maxAlternatives = 5;
   rec.continuous = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let aborted = false;
   const promise = new Promise<string[]>((resolve, reject) => {
-    let done = false;
+    let settled = false;
+    const finals: string[] = [];
+    let interim = "";
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
     rec.onresult = (e) => {
-      done = true;
-      const alts = Array.from(e.results[0] ?? []).map((a) => a.transcript);
-      resolve(alts);
+      const results = Array.from(e.results ?? []);
+      // Whole utterance so far, best alternative of each piece.
+      interim = results.map((r) => r[0]?.transcript ?? "").join(" ").replace(/\s+/g, " ").trim();
+      if (interim) opts.onInterim?.(interim);
+      const allFinal = results.length > 0 && results.every((r) => r.isFinal !== false);
+      if (allFinal) {
+        finals.length = 0;
+        if (results.length === 1) for (const a of Array.from(results[0])) finals.push(a.transcript.trim());
+        else finals.push(interim);
+        if (!finals.includes(interim) && interim) finals.push(interim);
+      }
     };
     rec.onerror = (e) => {
-      done = true;
-      reject(new Error(e.error));
+      // Something was heard already: use it rather than an error.
+      if (e.error === "no-speech" || e.error === "aborted") {
+        if (aborted) return settle(() => reject(new Error("aborted")));
+        const got = finals.length ? finals : interim ? [interim] : [];
+        return settle(() => (got.length ? resolve(got) : reject(new Error("no-speech"))));
+      }
+      settle(() => reject(new Error(e.error || "error")));
     };
     rec.onend = () => {
-      if (!done) resolve([]);
+      if (aborted) return settle(() => reject(new Error("aborted")));
+      const got = (finals.length ? finals : interim ? [interim] : []).filter(Boolean);
+      settle(() => resolve(got));
     };
-    rec.start();
+    try {
+      rec.start();
+    } catch (err) {
+      settle(() => reject(new Error((err as Error)?.name === "NotAllowedError" ? "not-allowed" : "audio-capture")));
+    }
+    timer = setTimeout(() => {
+      try {
+        rec.stop();
+      } catch {
+        /* already stopped */
+      }
+      // If the browser never fires onend, finish anyway.
+      setTimeout(() => {
+        const got = finals.length ? finals : interim ? [interim] : [];
+        settle(() => resolve(got));
+      }, 1500);
+    }, opts.maxMs ?? 9000);
   });
-  return { promise, stop: () => rec.stop() };
+  return {
+    promise,
+    stop: () => {
+      try {
+        rec.stop();
+      } catch {
+        /* ignore */
+      }
+    },
+    abort: () => {
+      aborted = true;
+      try {
+        rec.abort();
+      } catch {
+        /* ignore */
+      }
+    },
+  };
 }
 
 /* ───────────────────────── Recording (MediaRecorder) ───────────────────────── */

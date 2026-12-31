@@ -1,7 +1,7 @@
 "use client";
 
 import { AnimatePresence, motion } from "framer-motion";
-import { X } from "lucide-react";
+import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Exercise, L10n, Step } from "@/content/types";
 import { useT } from "@/i18n";
@@ -64,6 +64,8 @@ export function Player({
 
   const [queue, setQueue] = useState<Item[]>(() => steps.filter((s) => mode !== "test" || s.kind === "exercise").map((s, i) => ({ key: `s${i}`, step: s, recycled: 0 })));
   const [idx, setIdx] = useState(0);
+  /** Furthest step reached; steps before it can be revisited with the arrows. */
+  const [furthest, setFurthest] = useState(0);
   const [status, setStatus] = useState<Status>("idle");
   const [info, setInfo] = useState<AnswerInfo | undefined>();
   const [attempt, setAttempt] = useState(0);
@@ -96,8 +98,31 @@ export function Player({
     setInfo(undefined);
     setAttempt(0);
     if (idx + 1 >= queue.length) finish();
-    else setIdx((i) => i + 1);
+    else {
+      setIdx(idx + 1);
+      setFurthest((f) => Math.max(f, idx + 1));
+    }
   }, [idx, queue.length, finish]);
+
+  const canNavigate = mode !== "test";
+  const revisiting = idx < furthest;
+
+  /** Wrong answers on the live question go back into the queue, also when the learner steps away. */
+  function recycleIfWrong() {
+    if (status === "wrong" && !revisiting && item.recycled < MAX_RECYCLE && mode !== "test") {
+      setQueue((q) => [...q, { ...item, key: `${item.key}r`, recycled: item.recycled + 1 }]);
+    }
+  }
+
+  function goTo(target: number) {
+    if (!canNavigate || target < 0 || target > furthest || target === idx) return;
+    recycleIfWrong();
+    stopSpeaking();
+    setStatus("idle");
+    setInfo(undefined);
+    setAttempt(0);
+    setIdx(target);
+  }
 
   function handleAnswer(correct: boolean, inf?: AnswerInfo) {
     if (!item || item.step.kind !== "exercise") return;
@@ -115,8 +140,8 @@ export function Player({
       }
       return advance();
     }
-    // Only first tries build a combo; a mistake resets it.
-    const next = correct && attempt === 0 && item.recycled === 0 ? combo + 1 : correct ? combo : 0;
+    // Only first tries build a combo; a mistake resets it. A second look at an earlier question leaves it alone.
+    const next = revisiting ? combo : correct && attempt === 0 && item.recycled === 0 ? combo + 1 : correct ? combo : 0;
     setCombo(next);
     const milestone = correct && next !== combo && (next === 3 || next === 5 || next % 5 === 0);
     if (user?.settings.sfx) {
@@ -130,9 +155,7 @@ export function Player({
   }
 
   function continueAfterFeedback() {
-    if (status === "wrong" && item.recycled < MAX_RECYCLE && mode !== "test") {
-      setQueue((q) => [...q, { ...item, key: `${item.key}r`, recycled: item.recycled + 1 }]);
-    }
+    recycleIfWrong();
     advance();
   }
 
@@ -188,11 +211,23 @@ export function Player({
     <div className="min-h-dvh pb-44">
       <header className="sticky top-0 z-30 border-b border-line/60 bg-bg/95 backdrop-blur">
         <div className="tile-band" aria-hidden />
-        <div className="mx-auto flex max-w-3xl items-center gap-4 px-4 py-3">
+        <div className="mx-auto flex max-w-3xl items-center gap-2 px-3 py-3 sm:gap-4 sm:px-4">
           <button type="button" onClick={exit} className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-muted transition hover:bg-surface-2" aria-label={t("lesson.quit")}>
             <X size={22} />
           </button>
-          <ProgressBar value={(idx + (status !== "idle" ? 1 : 0)) / total} className="h-4" tone="good" />
+          {canNavigate && (
+            <div className="flex shrink-0 items-center">
+              <button type="button" data-testid="nav-prev" onClick={() => goTo(idx - 1)} disabled={idx === 0} className="grid h-10 w-9 place-items-center rounded-xl text-muted transition hover:bg-surface-2 hover:text-ink disabled:opacity-30 disabled:hover:bg-transparent" aria-label={t("lesson.prev")} title={t("lesson.prev")}>
+                <ChevronLeft size={24} className="rtl:rotate-180" />
+              </button>
+              {revisiting && (
+                <button type="button" data-testid="nav-next" onClick={() => goTo(idx + 1)} className="grid h-10 w-9 place-items-center rounded-xl text-muted transition hover:bg-surface-2 hover:text-ink" aria-label={t("lesson.next")} title={t("lesson.next")}>
+                  <ChevronRight size={24} className="rtl:rotate-180" />
+                </button>
+              )}
+            </div>
+          )}
+          <ProgressBar value={(Math.max(idx, furthest) + (status !== "idle" && !revisiting ? 1 : 0)) / total} className="h-4" tone="good" />
           <AnimatePresence>
             {combo >= 3 && mode !== "test" && (
               <motion.span key={combo} initial={{ scale: 0.4, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.6, opacity: 0 }} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-gold-soft px-2.5 py-1 text-sm font-extrabold text-gold-ink" aria-label={t("ex.combo", { n: combo })}>
@@ -213,6 +248,22 @@ export function Player({
         <VoiceNotice compact />
         <AnimatePresence mode="wait">
           <motion.div key={`${item.key}-${attempt}`} initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }} transition={{ duration: 0.22 }}>
+            {revisiting && isEx && item.step.kind === "exercise" && (
+              <p data-testid="revisit-note" className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-2xl bg-cobalt-soft px-3 py-2 text-xs font-bold text-cobalt-ink">
+                <span>↩ {t("lesson.reviewing")}</span>
+                {item.step.ex.id in firstTry.current && (
+                  <span className="font-semibold">
+                    · {t("lesson.firstTry")}: {firstTry.current[item.step.ex.id] ? `✓ ${t("lesson.firstRight")}` : `✗ ${t("lesson.firstWrong")}`}
+                    {given.current[item.step.ex.id] ? (
+                      <>
+                        {" "}
+                        “<span lang="tr">{given.current[item.step.ex.id]}</span>”
+                      </>
+                    ) : null}
+                  </span>
+                )}
+              </p>
+            )}
             {item.recycled > 0 && isEx && status === "idle" && <p className="mb-3 inline-flex rounded-full bg-gold-soft px-3 py-1 text-xs font-bold text-gold-ink">↻ {t("ex.recycled")}</p>}
             {item.step.kind === "exercise" ? (
               <div data-ex={item.step.ex.id} data-kind={item.step.ex.kind}>

@@ -451,3 +451,91 @@ export function aorist(infinitive: string, p: Person, negative = false): Derivat
   if (end) pieces.push({ t: end, role: "suffix" });
   return { pieces, word: join(pieces), notes };
 }
+
+/* ───────────────────────── Speech-recognition scoring ───────────────────────── */
+
+const ONES = ["", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"];
+const TENS = ["", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen", "doksan"];
+
+/** 0–999 999 → Turkish words ("1923" → "bin dokuz yüz yirmi üç"). */
+export function numberToTr(n: number): string {
+  if (!Number.isFinite(n) || n < 0 || n > 999_999 || !Number.isInteger(n)) return String(n);
+  if (n === 0) return "sıfır";
+  const under1000 = (x: number) => {
+    const h = Math.floor(x / 100);
+    const rest = x % 100;
+    return [h === 0 ? "" : h === 1 ? "yüz" : `${ONES[h]} yüz`, TENS[Math.floor(rest / 10)], ONES[rest % 10]].filter(Boolean).join(" ");
+  };
+  const th = Math.floor(n / 1000);
+  const rest = n % 1000;
+  return [th === 0 ? "" : th === 1 ? "bin" : `${under1000(th)} bin`, under1000(rest)].filter(Boolean).join(" ");
+}
+
+/** Normalise a transcript: Turkish lower-case, digits spelled out ("3." → "üç", "2'de" → "ikide"). */
+export function normalizeSpoken(s: string): string {
+  return normalize(
+    s
+      .replace(/(\d+)[.,](\d+)/g, "$1 virgül $2")
+      .replace(/(\d+)\.(?=\s|$)/g, "$1")
+      .replace(/(\d+)['’]?/g, (_, d: string) => ` ${numberToTr(Number(d))}`),
+  );
+}
+
+export type SpokenWord = { word: string; ok: boolean };
+
+/**
+ * How well a recognised transcript matches the target sentence.
+ * - digits are spelled out, punctuation and case ignored
+ * - each target word counts as heard if a transcript word is close to it (small slips allowed,
+ *   missing ş/ı/ğ marks forgiven), so one misheard word doesn't sink a long sentence
+ * - the score blends word coverage with whole-sentence similarity
+ */
+export function speechMatch(heard: string, target: string): { score: number; words: SpokenWord[] } {
+  const h = normalizeSpoken(heard);
+  // Keep the original spelling (capitals, punctuation) for display; compare the normalised form.
+  const tWords = target.split(/\s+/).filter((w) => normalize(w));
+  const tNorm = tWords.map((w) => normalizeSpoken(w));
+  const close = (a: string, b: string) => Math.max(similarity(a, b), similarity(fold(a), fold(b)) * 0.97);
+  // Recognisers sometimes glue words together ("hoşgeldiniz"): split those back along the target.
+  const hWords = h
+    .split(" ")
+    .filter(Boolean)
+    .flatMap((hw) => {
+      for (let i = 0; i + 1 < tNorm.length; i++) {
+        const a = tNorm[i].replace(/ /g, "");
+        const b = tNorm[i + 1].replace(/ /g, "");
+        if (hw.length >= a.length + 2 && close(hw, a + b) >= 0.85 && close(hw, a) < 0.74 && close(hw, b) < 0.74) return [hw.slice(0, a.length), hw.slice(a.length)];
+      }
+      return [hw];
+    });
+  const used = new Set<number>();
+  const words = tWords.map((orig, i) => {
+    // Compare without spaces, so "2 de" ↔ "ikide" and "1923" ↔ "bin dokuz yüz yirmi üç" line up.
+    const w = tNorm[i].replace(/ /g, "");
+    const span = tNorm[i].split(" ").length;
+    let best: number[] = [];
+    let bestScore = 0;
+    for (let j = 0; j < hWords.length; j++) {
+      for (const k of new Set([span, span + 1, Math.max(1, span - 1)])) {
+        const idx = Array.from({ length: k }, (_, n) => j + n);
+        if (idx.some((n) => n >= hWords.length || used.has(n))) continue;
+        const sc = close(idx.map((n) => hWords[n]).join(""), w);
+        if (sc > bestScore + 1e-9) {
+          bestScore = sc;
+          best = idx;
+        }
+      }
+    }
+    const need = w.length <= 3 ? 0.66 : 0.74;
+    const ok = best.length > 0 && bestScore >= need;
+    if (ok) best.forEach((n) => used.add(n));
+    return { word: orig, ok };
+  });
+  const coverage = words.length ? words.filter((w) => w.ok).length / words.length : 0;
+  const whole = close(h.replace(/ /g, ""), tNorm.join("").replace(/ /g, ""));
+  // Extra words the learner said that aren't in the target pull the score down a little.
+  const extra = Math.max(0, hWords.length - used.size);
+  const penalty = Math.min(0.2, extra * 0.05);
+  const score = Math.max(0, Math.min(1, 0.6 * coverage + 0.4 * whole - penalty));
+  return { score, words };
+}

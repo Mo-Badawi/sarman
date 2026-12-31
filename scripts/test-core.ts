@@ -15,7 +15,7 @@ import { VOCAB, VOCAB_BY_ID } from "@/content/vocabulary";
 import { mastery, newCard, review } from "@/lib/fsrs";
 import { emptyUserData } from "@/lib/model";
 import { checkpointUnlocked, lessonUnlocked, nextStep, unitUnlocked } from "@/lib/progress";
-import { aorist, checkTyped, lowerTr, future, locative, nounCase, past, PERSONS, plural, possessive, presentContinuous, questionParticle, toBe } from "@/lib/turkish";
+import { aorist, checkTyped, lowerTr, numberToTr, speechMatch, future, locative, nounCase, past, PERSONS, plural, possessive, presentContinuous, questionParticle, toBe } from "@/lib/turkish";
 
 let failures = 0;
 let passes = 0;
@@ -196,6 +196,23 @@ eq(checkTyped("Çay", ["çay"]).verdict, "correct", "case-insensitive");
 eq(checkTyped("cay", ["çay"]).verdict, "accent", "missing cedilla accepted with warning");
 eq(checkTyped("İstanbul'dayım.", ["İstanbul'dayım"]).verdict, "correct", "punctuation ignored");
 eq(checkTyped("kahve", ["çay"]).verdict, "wrong", "wrong word");
+
+/* ── Speech-recognition scoring ── */
+eq(numberToTr(1923), "bin dokuz yüz yirmi üç", "number words");
+eq(numberToTr(45), "kırk beş", "number words 45");
+ok(speechMatch("MERHABA", "Merhaba!").score === 1, "speech: case and punctuation ignored");
+ok(speechMatch("3 elma", "Üç elma").score > 0.95, "speech: digits spelled out");
+ok(speechMatch("saat 2 de", "Saat ikide.").score > 0.95, "speech: split word joined");
+ok(speechMatch("hoşgeldiniz", "Hoş geldiniz!").score > 0.95, "speech: glued words split");
+ok(speechMatch("tesekkur ederim", "Teşekkür ederim.").score > 0.9, "speech: missing Turkish marks forgiven");
+{
+  const r = speechMatch("ben ankara da yaşıyorum", "Ben İstanbul’da yaşıyorum.");
+  ok(r.score < 0.85 && r.words.map((w) => w.ok).join() === "true,false,true", "speech: the wrong word is marked");
+  eq(r.words[1].word, "İstanbul’da", "speech: original spelling kept for display");
+}
+ok(speechMatch("günaydın", "İyi akşamlar").score < 0.2, "speech: different phrase scores low");
+ok(speechMatch("", "Merhaba").score === 0, "speech: nothing heard scores 0");
+for (const e of Object.values(STATIC_EXERCISES)) if (e.kind === "speak") ok(speechMatch(e.tr, e.tr).score > 0.99, `speech: target matches itself (${e.id})`);
 
 /* ── FSRS ── */
 let c = newCard("x", 0);

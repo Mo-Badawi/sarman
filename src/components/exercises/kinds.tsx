@@ -7,9 +7,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ArrangeEx, ChoiceEx, DialogueEx, FillEx, ListenEx, MatchEx, SpeakEx, SuffixEx, TranslateEx, TypeEx } from "@/content/types";
 import { useT } from "@/i18n";
 import { shuffle } from "@/lib/random";
-import { getRecognition, recognizeOnce, speak, useRecorder } from "@/lib/speech";
+import { getRecognition, recognitionError, recognizeOnce, speak, stopSpeaking, useRecorder } from "@/lib/speech";
 import { useStore, useUser } from "@/lib/store";
-import { checkTyped, normalize, similarity } from "@/lib/turkish";
+import { checkTyped, normalize, speechMatch, type SpokenWord } from "@/lib/turkish";
 import { AudioButton, Illustration, Tr } from "../ui/primitives";
 import { CheckButton, type ExProps, Feedbacker, KeyHint, OptionContent, optText, Prompt, TurkishKeys, choiceClass, useChoiceKeys } from "./shared";
 
@@ -540,15 +540,22 @@ export function DialogueView({ ex, status, onAnswer, reveal }: ExProps<DialogueE
 
 /* ───────────────────────── Speaking practice ───────────────────────── */
 
+const isIOS = () => typeof navigator !== "undefined" && (/iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.userAgent.includes("Macintosh") && navigator.maxTouchPoints > 1));
+
 export function SpeakPanel({ text, glossText, onDone }: { text: string; glossText?: string; onDone?: (practised: boolean) => void }) {
   const { t, pct } = useT();
   const rec = useRecorder();
   const recordSpeaking = useStore((s) => s.recordSpeaking);
-  const [heard, setHeard] = useState<{ text: string; score: number } | null>(null);
+  const [heard, setHeard] = useState<{ text: string; score: number; words: SpokenWord[] } | null>(null);
+  const [live, setLive] = useState("");
   const [listening, setListening] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const practised = useRef(false);
-  const canRecognize = typeof window !== "undefined" && !!getRecognition();
+  const session = useRef<ReturnType<typeof recognizeOnce> | null>(null);
+  const [canRecognize, setCanRecognize] = useState(false);
+  useEffect(() => setCanRecognize(!!getRecognition()), []);
+  // Stop listening if the learner leaves the question.
+  useEffect(() => () => session.current?.abort(), []);
 
   const markPractised = () => {
     if (!practised.current) {
@@ -558,44 +565,122 @@ export function SpeakPanel({ text, glossText, onDone }: { text: string; glossTex
   };
 
   async function recognize() {
+    if (listening) {
+      session.current?.stop();
+      return;
+    }
+    // The model voice or a running recording would be heard by (or block) the recogniser.
+    stopSpeaking();
+    if (rec.state === "recording") rec.stop();
     setError(null);
     setHeard(null);
+    setLive("");
     setListening(true);
+    const s = recognizeOnce("tr-TR", { onInterim: setLive });
+    session.current = s;
     try {
-      const alts = await recognizeOnce("tr-TR").promise;
+      const alts = await s.promise;
       if (!alts.length) setError(t("ex.nothingHeard"));
       else {
-        const best = alts.map((a) => ({ text: a, score: similarity(a, text) })).sort((a, b) => b.score - a.score)[0];
+        const best = alts.map((a) => ({ text: a, ...speechMatch(a, text) })).sort((x, y) => y.score - x.score)[0];
         setHeard(best);
         markPractised();
       }
     } catch (e) {
-      setError((e as Error).message === "not-allowed" ? t("ex.micDenied") : t("ex.nothingHeard"));
+      const why = recognitionError((e as Error).message);
+      if (why !== "aborted")
+        setError(
+          why === "denied" ? `${t("ex.micDenied")}${isIOS() ? ` ${t("ex.iosSpeech")}` : ""}` : why === "noMic" ? t("ex.noMic") : why === "network" ? t("ex.recNetwork") : why === "unsupported" ? t("ex.recognitionUnsupported") : t("ex.nothingHeard"),
+        );
     } finally {
+      if (session.current === s) session.current = null;
       setListening(false);
+      setLive("");
     }
   }
+
+  const verdict = heard ? (heard.score >= 0.85 ? "great" : heard.score >= 0.6 ? "close" : "retry") : null;
+  const hits = heard?.words.filter((w) => w.ok).length ?? 0;
 
   return (
     <div>
       <div className="card mb-5 flex flex-col items-center gap-3 p-6 text-center">
-        <Tr className="text-2xl font-bold sm:text-3xl">{text}</Tr>
+        <p className="text-2xl font-bold sm:text-3xl" lang="tr" dir="ltr" data-testid="speak-target">
+          {heard
+            ? heard.words.map((w, i) => (
+                <span key={i} className={clsx("inline-block rounded-md px-0.5", w.ok ? "text-good" : "text-bad underline decoration-wavy decoration-2 underline-offset-4")}>
+                  {w.word}
+                  {i < heard.words.length - 1 ? "\u00a0" : ""}
+                </span>
+              ))
+            : text}
+        </p>
+        {heard && <span className="sr-only">{t("ex.wordsHit", { a: hits, b: heard.words.length })}</span>}
         {glossText && <p className="text-muted">{glossText}</p>}
         <div className="mt-1 flex items-center gap-2">
           <span className="text-xs font-bold uppercase tracking-wide text-muted">{t("ex.model")}</span>
           <AudioButton text={text} slow />
         </div>
       </div>
-      <div className="flex flex-wrap items-center justify-center gap-3">
+
+      {canRecognize && (
+        <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            data-testid="speak-mic"
+            onClick={recognize}
+            aria-pressed={listening}
+            aria-label={listening ? t("ex.tapToStop") : t("ex.speakNow")}
+            className={clsx(
+              "relative grid h-20 w-20 place-items-center rounded-full text-white shadow-[0_5px_0_rgb(0_0_0/0.18)] transition active:translate-y-1 active:shadow-none",
+              listening ? "bg-bad" : "bg-brand hover:brightness-110",
+            )}>
+            {listening && <span className="absolute inset-0 animate-ping rounded-full bg-bad/40" aria-hidden />}
+            {listening ? <Square size={26} className="relative" /> : <Mic size={32} />}
+          </button>
+          <p className="text-sm font-bold text-muted" aria-live="polite">
+            {listening ? t("ex.tapToStop") : heard ? t("ex.speakAgain") : t("ex.speakNow")}
+          </p>
+          {listening && live && (
+            <p className="text-lg font-semibold text-ink/80" lang="tr" dir="ltr" data-testid="speak-live">
+              “{live}”
+            </p>
+          )}
+        </div>
+      )}
+
+      {error && (
+        <p role="alert" className="mt-3 text-center text-sm text-bad">
+          {error}
+        </p>
+      )}
+      {heard && verdict && (
+        <div role="status" data-testid="speak-result" data-score={heard.score.toFixed(2)} className={clsx("mt-4 rounded-2xl p-4 text-center", verdict === "great" ? "bg-good-soft" : verdict === "close" ? "bg-gold-soft" : "bg-bad-soft")}>
+          <p className="text-lg font-extrabold">{t(verdict === "great" ? "ex.speakGreat" : verdict === "close" ? "ex.speakClose" : "ex.speakRetry")}</p>
+          <p className="mt-1">
+            <span className="font-semibold">{t("ex.youSaid")}:</span>{" "}
+            <span lang="tr" dir="ltr">
+              “{heard.text}”
+            </span>
+          </p>
+          <p className="mt-1 text-sm font-bold">
+            {t("ex.match", { pct: pct(heard.score).replace(/[%٪]/g, "") })} · {t("ex.wordsHit", { a: hits, b: heard.words.length })}
+          </p>
+          <p className="mt-2 text-xs text-muted">{t("ex.recognitionNote")}</p>
+        </div>
+      )}
+
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
         {rec.state !== "recording" ? (
           <button
             type="button"
-            className="btn-accent"
+            className={canRecognize ? "btn-ghost" : "btn-accent"}
+            disabled={listening}
             onClick={() => {
+              stopSpeaking();
               void rec.start();
-            }}
-          >
-            <Mic size={18} /> {t("ex.record")}
+            }}>
+            <Mic size={18} /> {canRecognize ? t("ex.recordSelf") : t("ex.record")}
           </button>
         ) : (
           <button
@@ -604,8 +689,7 @@ export function SpeakPanel({ text, glossText, onDone }: { text: string; glossTex
             onClick={() => {
               rec.stop();
               markPractised();
-            }}
-          >
+            }}>
             <Square size={16} /> {t("ex.stop")}
           </button>
         )}
@@ -614,23 +698,10 @@ export function SpeakPanel({ text, glossText, onDone }: { text: string; glossTex
             <Play size={16} /> {t("ex.playMine")}
           </button>
         )}
-        {canRecognize && (
-          <button type="button" className="btn-soft" disabled={listening} onClick={recognize}>
-            <Headphones size={16} /> {listening ? t("ex.listening") : t("ex.recognize")}
-          </button>
-        )}
       </div>
       {rec.state === "denied" && <p className="mt-3 text-center text-sm text-bad">{t("ex.micDenied")}</p>}
       {rec.state === "unsupported" && <p className="mt-3 text-center text-sm text-muted">{t("ex.recordUnsupported")}</p>}
       {!canRecognize && <p className="mt-3 text-center text-xs text-muted">{t("ex.recognitionUnsupported")}</p>}
-      {error && <p className="mt-3 text-center text-sm text-bad">{error}</p>}
-      {heard && (
-        <div className={clsx("mt-4 rounded-2xl p-4 text-center", heard.score >= 0.8 ? "bg-good-soft" : heard.score >= 0.5 ? "bg-gold-soft" : "bg-bad-soft")}>
-          <p>{t("ex.heard", { text: heard.text })}</p>
-          <p className="mt-1 font-bold">{t("ex.match", { pct: pct(heard.score).replace(/[%٪]/g, "") })}</p>
-          <p className="mt-2 text-xs text-muted">{t("ex.recognitionNote")}</p>
-        </div>
-      )}
       {onDone && (
         <div className="mt-6 flex flex-wrap justify-end gap-3">
           <p className="me-auto self-center text-xs font-semibold text-muted">{t("ex.notScored")}</p>
